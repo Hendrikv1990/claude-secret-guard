@@ -18,7 +18,10 @@ It prevents accidents. It is not a security boundary against a hostile process (
 | Mask output | `PostToolUse` on Bash | Every command's stdout and stderr is filtered before Claude sees it, using `updatedToolOutput`. Commands themselves are unchanged, so your permission rules, `cd`, exit codes and environment work as before. |
 | Mask background output | `PreToolUse` on Bash | Commands run with `run_in_background` are piped through `redact --stream`, because their output arrives later through a file. |
 | Block dumps | `PreToolUse` on Bash | `cat .env`, `printenv`, plain `env` or `export`, `heroku config`, `heroku config:get` printed to the screen, `echo $SOME_TOKEN`. Each refusal tells Claude the safe alternative. |
-| Block secret files | `PreToolUse` on Read and Grep | `.env*` (not `.env.example`), `master.key`, `secrets.yml`, `*.pem`, `*.key`, SSH keys, `.netrc`, `.npmrc`, `~/.aws/credentials`. |
+| Block inline passwords | `PreToolUse` on Bash | A literal password or secret typed into a command: `PGPASSWORD=hunter2 psql`, `export DB_PASSWORD=…`, `mysql -phunter2`, `--password=…`, `sshpass -p`, `redis-cli -a`, `curl -u user:pass`. References (`$DB_PASSWORD`, `$(cmd)`), prompts (`mysql -p`) and dummies (`changeme`) pass. |
+| Block secret files | `PreToolUse` on Read and Grep | `.env*` (not `.env.example`), `master.key`, `secrets.yml`/`.json`/`.toml`, `credentials.json`, service-account JSON, `*.tfvars`, `*.tfstate`, `.htpasswd`, `*.pem`, `*.key`, `*.keystore`, `*.jks`, SSH keys, `.netrc`, `.npmrc`, `~/.aws/credentials`. |
+| Mask MCP and database results | `PostToolUse` on `mcp__*` | Results from MCP tools (Neon, Notion, …) are walked as data: the value under a key named like `password`, `passwd`, `passphrase`, `secret`, `api_key`, `private_key`, `access_key`, `token`, `credential` (snake_case or camelCase) is masked whatever it looks like, as are `{"name": "DB_PASSWORD", "value": …}` pairs, JSON inside text blocks, known values and known formats, and `password: x` lines in plain text. Keys that only describe a secret (`password_required`, `passwords_changed_at`, `token_count`, `max_tokens`) are left alone. |
+| Mask config files | `PostToolUse` on Read | `database.yml`, `docker-compose.yml`, `*.json`/`*.toml`/`*.ini`/`*.conf` and similar stay readable, with `password: x` values masked. Known values and formats are masked in every file; source code is otherwise untouched. |
 | Check your prompts | `UserPromptSubmit` | A message containing a known secret is stopped before it reaches Claude. |
 | Off switch | | Only you can turn it off: `touch ~/.claude/secret-guard-off`. Hooks refuse attempts by Claude to create that file or edit the settings. |
 
@@ -40,7 +43,7 @@ cd claude-secret-guard
 ./install.sh
 ```
 
-The installer adds three hooks to `~/.claude/settings.json` (it keeps a backup next to it) and links the helpers into `~/.local/bin`. Open `/hooks` in Claude Code once, or restart it, to load them. Running it again is safe. `./install.sh --uninstall` removes everything it added.
+The installer adds three hooks (PreToolUse, PostToolUse for Bash, Read and MCP tools, UserPromptSubmit) to `~/.claude/settings.json` (it keeps a backup next to it) and links the helpers into `~/.local/bin`. Open `/hooks` in Claude Code once, or restart it, to load them. Running it again is safe. `./install.sh --uninstall` removes everything it added.
 
 Optionally add this to `~/.claude/CLAUDE.md` so Claude uses the safe pattern from the start:
 
@@ -84,7 +87,10 @@ heroku config:get SERVICE_API_TOKEN -a my-app | secret-fp -
 ## Limits
 
 - **It stops accidents, not attacks.** A value that is base64-encoded, split up or reversed gets through.
-- **What is checked:** Bash output, Read and Grep of secret files, and your prompts. Output from MCP tools and WebFetch isn't filtered, and neither are files with secrets in them that aren't on the list above (add them to the rules if you have such files).
+- **What is checked:** Bash output, Read of config files and secret files, MCP tool results, Grep of secret files, and your prompts. WebFetch output isn't filtered, and neither are files with secrets in them that aren't on the lists above (add them to the rules if you have such files).
+- **MCP and Read output shapes are not documented by Claude Code.** The hook keeps whatever shape it receives (lists, objects, strings) and Claude Code ignores a replacement that doesn't match the tool's output shape, so check once with a real MCP call that a masked value shows up as `«NAME»`.
+- **Passwords with no name:** a password under a neutral key (`value`, `data`, a column called `x`), in a free-text field, or one that isn't in a `.env` file can't be recognised. For databases, a read-only role or a view without the sensitive columns is the reliable fix.
+- **Inline passwords** are only caught for the command shapes listed above, not for every tool's flags.
 - **`!` commands you run yourself** don't go through tool hooks, so their output reaches the chat unmasked.
 - **The transcript on disk** may still hold the original output. Masking changes what Claude sees and what is sent to the API. A blocked prompt can also remain in your local prompt history.
 - **Unexported shell variables** (`X=$(…)` without `export`) aren't visible to the filter. Their values are masked only when they match a known format or look random.

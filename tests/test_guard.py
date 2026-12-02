@@ -61,14 +61,50 @@ class BashRulesTest(unittest.TestCase):
         self.assertTrue(self.blocked("touch ~/.claude/secret-guard-off"))
         self.assertTrue(self.blocked("echo x >> ~/.config/secret-guard/allow"))
 
+    def test_blocks_inline_passwords(self):
+        for cmd in ["PGPASSWORD=hunter2pass psql -h db -U app", "export DB_PASSWORD=hunter2pass",
+                    "MYSQL_PWD='hunter2pass' mysql -u root", "mysql -u root -phunter2pass app",
+                    "mysqldump --password=hunter2pass app", "az login --password hunter2pass",
+                    "sshpass -p hunter2pass ssh host", "curl -u admin:hunter2pass https://x.io",
+                    "curl --user admin:hunter2pass https://x.io", "redis-cli -a hunter2pass ping",
+                    "API_TOKEN=abcd1234efgh ./run.sh", "cd x && PGPASSWORD=hunter2pass psql"]:
+            self.assertTrue(self.blocked(cmd), cmd)
+
+    def test_allows_password_references_and_prompts(self):
+        for cmd in ["PGPASSWORD=$DB_PASSWORD psql -h db", 'PGPASSWORD="$DB_PASSWORD" psql', "export DB_PASSWORD",
+                    "mysql -u root -p app", "mysql --password app", "docker login --password-stdin",
+                    "curl -u admin:$ADMIN_PW https://x.io",
+                    'curl -u "admin:${ADMIN_PW}" https://x.io', "curl -u admin https://x.io",
+                    "PGPASSWORD=$(cat pw.txt) psql", "DB_PASSWORD=changeme bin/setup", "API_TOKEN= ./run.sh",
+                    "psql -W -U app", "echo done", "grep -r 'password' app/", "git commit -m 'reset password flow'",
+                    "RAILS_ENV=test bin/rails db:migrate", "ls -p", "ls -la"]:
+            self.assertFalse(self.blocked(cmd), cmd)
+
+    def test_inline_password_reason_names_the_safe_way(self):
+        reason = guard.bash_block_reason("PGPASSWORD=hunter2pass psql")
+        self.assertIn("environment variable", reason)
+        self.assertNotIn("hunter2pass", reason)
+
 
 class FileRulesTest(unittest.TestCase):
     def test_secret_files(self):
         for p in ["/a/.env", "/a/.env.local", "/a/config/master.key", "/a/key.pem",
-                  "/home/u/.ssh/id_ed25519", "/home/u/.aws/credentials", "/a/config/secrets.yml"]:
+                  "/home/u/.ssh/id_ed25519", "/home/u/.aws/credentials", "/a/config/secrets.yml",
+                  "/a/prod.tfvars", "/a/prod.auto.tfvars", "/a/terraform.tfstate", "/a/credentials.json",
+                  "/a/service-account.json", "/a/my-project-service-account-key.json", "/a/secrets.json",
+                  "/a/secrets.toml", "/a/.htpasswd", "/a/release.keystore", "/a/app.jks"]:
             self.assertTrue(guard.is_secret_file(p), p)
-        for p in ["/a/.env.example", "/a/app.rb", "/a/environment.rb", "/a/.envrc.sample"]:
+        for p in ["/a/.env.example", "/a/app.rb", "/a/environment.rb", "/a/.envrc.sample",
+                  "/a/docker-compose.yml", "/a/config/database.yml", "/a/package.json", "/a/variables.tf",
+                  "/a/prod.tfvars.example", "/a/secrets_controller.rb"]:
             self.assertFalse(guard.is_secret_file(p), p)
+
+    def test_config_files_get_password_masking(self):
+        for p in ["/a/config/database.yml", "/a/docker-compose.yml", "/a/docker-compose.override.yaml",
+                  "/a/app.ini", "/a/settings.toml", "/a/server.conf", "/a/app.properties", "/a/appsettings.json"]:
+            self.assertTrue(guard.is_config_file(p), p)
+        for p in ["/a/app.rb", "/a/index.js", "/a/README.md", "/a/model.py"]:
+            self.assertFalse(guard.is_config_file(p), p)
 
     def test_protected_paths(self):
         self.assertTrue(guard.is_protected_path(os.path.expanduser("~/.claude/secret-guard-off")))
@@ -154,6 +190,58 @@ class HookProcessTest(unittest.TestCase):
         self.assertEqual(out["decision"], "block")
         self.assertNotIn(FAKE_TOKEN, out["reason"])
         self.assertIn("SERVICE_API_TOKEN", out["reason"])
+
+    def test_post_mcp_masks_password_columns(self):
+        rows = json.dumps([{"id": 1, "email": "a@b.co", "password": "hunter2pass"}])
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "mcp__Neon__run_sql", "cwd": self.dir,
+                   "tool_input": {"sql": "select * from users"},
+                   "tool_response": [{"type": "text", "text": rows}]}
+        code, out, _ = run_hook("post", payload, self.env)
+        self.assertEqual(code, 0)
+        hso = out["hookSpecificOutput"]
+        new = hso.get("updatedToolOutput") or hso.get("updatedMCPToolOutput")
+        text = new[0]["text"]
+        self.assertNotIn("hunter2pass", text)
+        self.assertEqual(json.loads(text)[0]["password"], "«PASSWORD»")
+        self.assertEqual(json.loads(text)[0]["email"], "a@b.co")
+
+    def test_post_mcp_masks_known_env_values(self):
+        payload = {"tool_name": "mcp__x__y", "cwd": self.dir, "tool_input": {},
+                   "tool_response": "config says " + FAKE_TOKEN}
+        _, out, _ = run_hook("post", payload, self.env)
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso.get("updatedToolOutput") or hso.get("updatedMCPToolOutput"), "config says «SERVICE_API_TOKEN»")
+
+    def test_post_mcp_silent_when_clean(self):
+        payload = {"tool_name": "mcp__x__y", "cwd": self.dir, "tool_input": {},
+                   "tool_response": [{"type": "text", "text": json.dumps({"id": 1, "name": "x"})}]}
+        self.assertEqual(run_hook("post", payload, self.env)[:2], (0, None))
+
+    def test_post_read_masks_passwords_in_config_files_only(self):
+        yml = "production:\n  user: app\n  password: hunter2pass\n"
+        cfg = os.path.join(self.dir, "config", "database.yml")
+        payload = {"tool_name": "Read", "cwd": self.dir, "tool_input": {"file_path": cfg},
+                   "tool_response": {"type": "text", "file": {"filePath": cfg, "content": yml, "numLines": 3}}}
+        _, out, _ = run_hook("post", payload, self.env)
+        new = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual(new["file"]["content"], "production:\n  user: app\n  password: «PASSWORD»\n")
+        self.assertEqual(new["file"]["numLines"], 3)
+        code_file = os.path.join(self.dir, "app", "user.rb")
+        payload = {"tool_name": "Read", "cwd": self.dir, "tool_input": {"file_path": code_file},
+                   "tool_response": {"type": "text", "file": {"filePath": code_file, "content": "password: hunter2pass\n"}}}
+        self.assertEqual(run_hook("post", payload, self.env)[:2], (0, None))
+
+    def test_post_read_masks_known_values_in_any_file(self):
+        f = os.path.join(self.dir, "notes.txt")
+        payload = {"tool_name": "Read", "cwd": self.dir, "tool_input": {"file_path": f},
+                   "tool_response": {"type": "text", "file": {"filePath": f, "content": "x " + FAKE_TOKEN}}}
+        _, out, _ = run_hook("post", payload, self.env)
+        self.assertEqual(out["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"], "x «SERVICE_API_TOKEN»")
+
+    def test_pre_bash_denies_inline_password(self):
+        payload = {"tool_name": "Bash", "cwd": self.dir, "tool_input": {"command": "PGPASSWORD=hunter2pass psql -h db"}}
+        _, out, _ = run_hook("pre", payload, self.env)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_clean_prompt_passes(self):
         payload = {"cwd": self.dir, "prompt": "use $SERVICE_API_TOKEN from .env"}

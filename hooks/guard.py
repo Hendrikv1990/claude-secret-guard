@@ -2,7 +2,7 @@
 """Claude Code hook entry point.
 
   guard.py pre     PreToolUse   (Bash, Read, Grep, Edit, Write, NotebookEdit)
-  guard.py post    PostToolUse  (Bash)
+  guard.py post    PostToolUse  (Bash, Read, mcp__*)
   guard.py prompt  UserPromptSubmit
 """
 
@@ -54,20 +54,39 @@ def pre(data):
             deny("Only the user can change secret-guard's off switch or settings.")
 
 
+def post_output(new, mcp=False):
+    out = {"hookEventName": "PostToolUse", "updatedToolOutput": new}
+    if mcp:
+        out["updatedMCPToolOutput"] = new  # older Claude Code versions only know this one for MCP tools
+    emit({"hookSpecificOutput": out})
+
+
 def post(data):
+    tool = data.get("tool_name") or ""
     resp = data.get("tool_response")
-    if data.get("tool_name") != "Bash" or not isinstance(resp, dict):
-        return
     cwd = data.get("cwd") or os.getcwd()
-    cmd = (data.get("tool_input") or {}).get("command", "")
-    r = sg.Redactor.for_cwd([cwd] + sg.cd_targets(cmd, cwd))
-    new, changed = dict(resp), False
-    for key in ("stdout", "stderr"):
-        if isinstance(resp.get(key), str):
-            new[key] = r.redact(resp[key])
-            changed |= new[key] != resp[key]
-    if changed:
-        emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": new}})
+    ti = data.get("tool_input") or {}
+    if tool == "Bash":
+        if not isinstance(resp, dict):
+            return
+        cmd = ti.get("command", "")
+        r = sg.Redactor.for_cwd([cwd] + sg.cd_targets(cmd, cwd))
+        new, changed = dict(resp), False
+        for key in ("stdout", "stderr"):
+            if isinstance(resp.get(key), str):
+                new[key] = r.redact(resp[key])
+                changed |= new[key] != resp[key]
+        if changed:
+            post_output(new)
+    elif tool == "Read" or tool.startswith("mcp__"):
+        # Same shape in, same shape out: dicts, lists and strings are walked, nothing else changes.
+        # Read: known values and formats everywhere, `password: x` lines only in config files (never source code).
+        # MCP: keys named like password/secret/token are masked in JSON results, plus `password: x` lines in text.
+        r = sg.Redactor.for_cwd(cwd)
+        kv = guard.is_config_file(ti.get("file_path")) if tool == "Read" else True
+        new = r.redact_structured(resp, kv_text=kv)
+        if new != resp:
+            post_output(new, mcp=tool.startswith("mcp__"))
 
 
 def prompt(data):
@@ -87,6 +106,7 @@ def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.path.exists(sg.OFF_SWITCH):
         return
+    data = None
     try:
         data = json.load(sys.stdin)
         {"pre": pre, "post": post, "prompt": prompt}[event](data)
@@ -95,8 +115,12 @@ def main():
         if event == "pre":
             deny(msg + ". Fix the hook, or the user can create ~/.claude/secret-guard-off.")
         elif event == "post":
-            emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": {
-                "stdout": f"[{msg}; output hidden]", "stderr": "", "interrupted": False, "isImage": False}}})
+            tool = (data or {}).get("tool_name") or ""
+            if tool.startswith("mcp__"):
+                post_output(f"[{msg}; output hidden]", mcp=True)
+            else:
+                emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": {
+                    "stdout": f"[{msg}; output hidden]", "stderr": "", "interrupted": False, "isImage": False}}})
         else:
             emit({"decision": "block", "reason": msg})
 

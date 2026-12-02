@@ -7,6 +7,7 @@ are masked even when their value is unknown.
 """
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -51,6 +52,44 @@ PATTERNS = [
 ]
 BEGIN_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 END_KEY = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+
+# Structured data (MCP and database results, config files): mask the value under a key by its
+# *name*, whatever the value looks like. Keys are matched in snake_case (camelCase is converted).
+STRUCT_KEY_RE = re.compile(
+    r"pass(?:word|wd|phrase)|(?:^|_)pwd(?:$|_)|secret|api_?key|private_?key|access_?key|auth_?key|"
+    r"(?:encryption|signing|master|session)_?key|(?:^|_)token$|(?:^|_)token_(?:secret|value|hash|string)$|"
+    r"credential|^authorization$|^auth$"
+)
+# ...unless the key only describes the secret (timestamps, flags, ids, hints).
+STRUCT_KEY_SKIP_RE = re.compile(
+    r"(?:_at|_on|_date|_count|_required|_enabled|_length|_policy|_strength|_type|_expires?|_ttl|"
+    r"_updated|_changed|_set|_present|_id|_name|_arn|_prefix|_label|_hint|_last4|_last_four|_url)$"
+)
+# name/value pairs: {"name": "DB_PASSWORD", "value": "..."} (env var listings, settings tables)
+NAME_FIELDS = ("name", "key", "Name", "Key")
+VALUE_FIELDS = ("value", "Value")
+# key: value / key=value lines in plain text (config files, free text from MCP tools)
+KV_TEXT_RE = re.compile(
+    r"(?im)(?P<head>(?:^|[\s,{;\"'])[\"']?(?P<key>[A-Za-z0-9_.-]*?(?:pass(?:word|wd|phrase)|pwd|secret|api_?key|"
+    r"private_?key|access_?key|auth_?token|access_?token|refresh_?token|api_?token|client_?secret|credential)"
+    r"[A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*[\"']?)(?P<secret>[^\s\"',;{}()<>\[\]$%\\]{4,})(?=[\s\"',;]|$)"
+)
+KV_SKIP_VALUES = {"string", "str", "integer", "int", "number", "boolean", "bool", "required", "optional",
+                  "object", "array", "hash", "base64"}
+CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _snake(key):
+    return CAMEL_RE.sub("_", str(key)).replace("-", "_").replace(".", "_").lower()
+
+
+def _label(name):
+    return re.sub(r"[^A-Z0-9]+", "_", str(name).upper()).strip("_") or "SECRET"
+
+
+def _sensitive_key(key):
+    k = _snake(key)
+    return bool(STRUCT_KEY_RE.search(k)) and not STRUCT_KEY_SKIP_RE.search(k)
 
 
 def parse_env_file(path):
@@ -267,3 +306,65 @@ class Redactor:
 
     def redact(self, text):
         return "".join(self.redact_lines(text.splitlines(True)))
+
+    # -- structured data (MCP / database results, config files) ---------------------------------
+
+    def _maskable(self, value):
+        """A string value worth masking under a secret-looking key."""
+        if not isinstance(value, str):
+            return False
+        v = value.strip()
+        return bool(v) and not v.startswith("«") and v not in self.allow and v.lower() not in DUMMY_VALUES \
+            and not PATH_RE.match(v)
+
+    def _mask_kv(self, text):
+        def sub(m):
+            s = m.group("secret")
+            if (s.startswith("«") or s in self.allow or s.lower() in DUMMY_VALUES or s.lower() in KV_SKIP_VALUES
+                    or re.fullmatch(r"[0-9.:-]+", s)):
+                return m.group(0)
+            return m.group("head") + f"«{_label(m.group('key'))}»"
+        return KV_TEXT_RE.sub(sub, text)
+
+    def _structured_string(self, s, kv_text):
+        stripped = s.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                walked = self.redact_structured(parsed, kv_text)
+                if walked == parsed:
+                    return s
+                return json.dumps(walked, ensure_ascii=False, indent=2 if "\n" in stripped else None)
+        out = self.redact(s)
+        return self._mask_kv(out) if kv_text else out
+
+    def redact_structured(self, obj, kv_text=False):
+        """Mask secrets in parsed tool output of any shape (dicts, lists, strings, JSON inside strings).
+
+        Values under keys named like password/secret/api_key/token are masked whatever they look like;
+        known values and formats are masked in every string. With kv_text, `password: x` lines in plain
+        text are masked too (for config files and free text, not for source code).
+        """
+        if isinstance(obj, str):
+            return self._structured_string(obj, kv_text)
+        if isinstance(obj, list):
+            return [self.redact_structured(v, kv_text) for v in obj]
+        if not isinstance(obj, dict):
+            return obj
+        label = None
+        name = next((obj[f] for f in NAME_FIELDS if isinstance(obj.get(f), str)), None)
+        if name and any(isinstance(obj.get(f), str) for f in VALUE_FIELDS):
+            if SECRET_NAME_RE.search(name) or _sensitive_key(name):
+                label = _label(name)
+        out = {}
+        for k, v in obj.items():
+            if isinstance(v, str) and self._maskable(v) and (
+                    _sensitive_key(k) or (label and k in VALUE_FIELDS and len(v.strip()) >= 4
+                                          and not re.fullmatch(r"[0-9.:-]+", v.strip()))):
+                out[k] = f"«{label if (label and k in VALUE_FIELDS and not _sensitive_key(k)) else _label(_snake(k))}»"
+            else:
+                out[k] = self.redact_structured(v, kv_text)
+        return out

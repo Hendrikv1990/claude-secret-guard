@@ -18,8 +18,13 @@ DISPLAY_COMMANDS = {
 SECRET_BASENAMES = {
     "master.key", "credentials.key", "secrets.yml", "secrets.yaml", ".netrc", ".pgpass",
     ".npmrc", ".pypirc", ".git-credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "credentials.json", "secrets.json", "secrets.toml", ".htpasswd", "terraform.tfstate",
+    "terraform.tfstate.backup",
 }
-SECRET_EXTENSIONS = (".pem", ".p12", ".pfx", ".key")
+SECRET_EXTENSIONS = (".pem", ".p12", ".pfx", ".key", ".tfvars", ".tfstate", ".keystore", ".jks")
+SERVICE_ACCOUNT_RE = re.compile(r"service[-_]?account.*\.json$", re.I)
+# Config files that often hold a password next to harmless settings: readable, with values masked.
+CONFIG_EXTENSIONS = (".yml", ".yaml", ".json", ".toml", ".ini", ".cfg", ".conf", ".properties", ".xml")
 WRITE_HINTS = re.compile(r"(>|\btouch\b|\brm\b|\bmv\b|\bcp\b|\btee\b|\bln\b|\bmkdir\b|\bsed\s+-i|\bchmod\b|\bpython|\bruby\b|\bnode\b|\bperl\b|\bdd\b)")
 SEPARATORS = {";", "&&", "||", "|", "&", "\n", "|&", "(", ")"}
 
@@ -32,7 +37,15 @@ def is_secret_file(path):
         return True
     if base == "credentials" and os.path.basename(os.path.dirname(path)) == ".aws":
         return True
+    if SERVICE_ACCOUNT_RE.search(base):
+        return True
     return base.endswith(SECRET_EXTENSIONS) and not base.endswith(".pub")
+
+
+def is_config_file(path):
+    """Config files whose password values are masked when read (not blocked)."""
+    base = os.path.basename((path or "").rstrip("/")).lower()
+    return bool(base) and (base.endswith(CONFIG_EXTENSIONS) or base.startswith("docker-compose"))
 
 
 def is_protected_path(path):
@@ -40,8 +53,19 @@ def is_protected_path(path):
     return path == sg.OFF_SWITCH or path == sg.CONFIG_DIR or path.startswith(sg.CONFIG_DIR + os.sep)
 
 
-def _segments(cmd):
-    """Split a shell command into simple-command word lists. Best effort."""
+PASSWORD_HINT = (
+    "Don't put the password in the command line: it ends up in the chat and in shell history. "
+    "Load it from an environment variable instead (`set -a; source .env; set +a`, then "
+    "`PGPASSWORD=\"$DB_PASSWORD\" psql ...`), or use a config file such as ~/.pgpass or ~/.my.cnf. "
+    "Store a new one with `! envset NAME --clipboard`."
+)
+ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+MYSQL_LIKE = ("mysql", "mariadb")
+WRAPPERS = ("sudo", "command", "exec", "time", "nohup", "then", "do", "else", "{", "}")
+
+
+def _split(cmd):
+    """Tokenize a shell command into simple-command word lists, keeping `NAME=value` prefixes."""
     try:
         lexer = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
@@ -58,21 +82,93 @@ def _segments(cmd):
             current.append(tok)
     if current:
         segments.append(current)
+    return segments
+
+
+def _segments(cmd):
+    """Simple commands with env-var prefixes and wrappers like sudo removed. Best effort."""
     cleaned = []
-    for seg in segments:
+    for seg in _split(cmd):
         while seg and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[0]):
             seg = seg[1:]
-        while seg and seg[0] in ("sudo", "command", "exec", "time", "nohup", "then", "do", "else", "{", "}"):
+        while seg and seg[0] in WRAPPERS:
             seg = seg[1:]
         if seg:
             cleaned.append(seg)
     return cleaned
 
 
+def _literal_secret(value):
+    """A value typed into the command, not a reference ($VAR, $(cmd)), placeholder or path."""
+    v = (value or "").strip()
+    if len(v) < 4 or "$" in v or "`" in v or v.lower() in sg.DUMMY_VALUES or sg.PATH_RE.match(v):
+        return False
+    if "://" in v:
+        return sg._url_has_password(v)
+    return True
+
+
+def _assignment_reason(tok):
+    m = ASSIGNMENT_RE.match(tok)
+    if m and (sg.SECRET_NAME_RE.search(m.group(1)) and _literal_secret(m.group(2))):
+        return f"`{m.group(1)}=…` puts a secret value in the command. {PASSWORD_HINT}"
+    return None
+
+
+def _inline_password_reason(seg):
+    """Why a simple command (tokens, with NAME=value prefixes) types a password or secret inline."""
+    i = 0
+    while i < len(seg) and ASSIGNMENT_RE.match(seg[i]):
+        reason = _assignment_reason(seg[i])
+        if reason:
+            return reason
+        i += 1
+    seg = seg[i:]
+    while seg and seg[0] in WRAPPERS:
+        seg = seg[1:]
+    if not seg:
+        return None
+    base, args = os.path.basename(seg[0]), seg[1:]
+    if base in ("export", "declare", "typeset", "local", "readonly"):
+        for tok in args:
+            reason = _assignment_reason(tok)
+            if reason:
+                return reason
+        return None
+    for n, tok in enumerate(args):
+        nxt = args[n + 1] if n + 1 < len(args) else None
+        value = None
+        m = re.match(r"^--[A-Za-z-]*?(?:password|passwd|passphrase)=(.*)$", tok, re.I)
+        if m:
+            value = m.group(1)
+        elif re.match(r"^--(?:password|passwd|passphrase)$", tok, re.I) and not base.startswith(MYSQL_LIKE):
+            value = nxt if nxt and not nxt.startswith("-") else None
+        elif base.startswith(MYSQL_LIKE) and re.match(r"^-p.+", tok):
+            value = tok[2:]
+        elif base == "sshpass" and tok == "-p":
+            value = nxt
+        elif base == "sshpass" and re.match(r"^-p.+", tok):
+            value = tok[2:]
+        elif base in ("redis-cli", "valkey-cli") and tok == "-a":
+            value = nxt
+        elif base == "curl" and tok in ("-u", "--user"):
+            value = nxt.split(":", 1)[1] if nxt and ":" in nxt else None
+        elif base == "curl" and re.match(r"^--user=.+:.+", tok):
+            value = tok.split(":", 1)[1]
+        if value is not None and _literal_secret(value):
+            return f"`{base} {tok.split('=')[0]}` with a literal password. {PASSWORD_HINT}"
+    return None
+
+
 def bash_block_reason(cmd):
     """Return why a command must not run, or None."""
     if ("secret-guard-off" in cmd or ".config/secret-guard" in cmd) and WRITE_HINTS.search(cmd):
         return "Only the user can change secret-guard's off switch or settings."
+
+    for raw in _split(cmd):
+        reason = _inline_password_reason(raw)
+        if reason:
+            return reason
 
     for seg in _segments(cmd):
         name, args = seg[0], seg[1:]
