@@ -54,7 +54,7 @@ It skips values that aren't secrets: anything under 8 characters, numbers, `true
 
 ## Install
 
-Requires macOS or Linux, `python3` (3.8+, standard library only) and Claude Code.
+Requires macOS or Linux, `python3` (3.8+, standard library only) and Claude Code. Not technical? See the step-by-step guide in [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md).
 
 ```sh
 git clone https://github.com/Hendrikv1990/claude-secret-guard.git
