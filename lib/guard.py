@@ -1,5 +1,6 @@
 """Rules for the Claude Code hooks: what to block, what to wrap, what to mask."""
 
+import fnmatch
 import os
 import re
 import shlex
@@ -62,6 +63,87 @@ PASSWORD_HINT = (
 ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 MYSQL_LIKE = ("mysql", "mariadb")
 WRAPPERS = ("sudo", "command", "exec", "time", "nohup", "then", "do", "else", "{", "}")
+
+
+SQL_FIELDS = {"sql", "sqlstatements", "statements", "query", "queries", "migrationsql", "migration_sql"}
+SQL_TOOL_RE = re.compile(r"sql|query|migration|transaction", re.I)
+STRONG_ARG_RE = re.compile(r"pass(?:word|wd|phrase)|secret|api_?key|private_?key")
+SQL_HINT = (
+    "Don't put the secret in the SQL: the statement is stored in the chat. Ask the user to run it in their own "
+    "terminal (`! psql \"$DATABASE_URL\" -c ...`, `\\password role` in psql, or the Neon console), or keep the value "
+    "out of the statement (a placeholder, NULL, or a hash computed by a script that reads it from the environment)."
+)
+MCP_ARG_HINT = (
+    "Don't pass a secret as a tool argument: it is stored in the chat and MCP calls can't read environment variables. "
+    "Ask the user to set it in the service's console or CLI (`! command` runs in their own shell). "
+    "To allow a tool, add its name or a pattern like `mcp__Neon__create_auth_*` to ~/.config/secret-guard/mcp-allow."
+)
+SQL_PASSWORD_LITERAL_RE = re.compile(r"(?i)\bpassword\s+e?'((?:[^']|'')+)'")
+SQL_CRYPT_LITERAL_RE = re.compile(r"(?i)\bcrypt\(\s*'([^']+)'\s*,\s*gen_salt")
+SQL_ASSIGN_LITERAL_RE = re.compile(r"(?i)\b([a-z_][a-z0-9_]*)\s*=\s*'((?:[^']|'')*)'")
+SQL_SYSTEM_PASSWORD_TABLES_RE = re.compile(r"(?i)\b(?:pg_authid|pg_shadow|pg_user_mapping)\b")
+
+
+def _sql_literal_is_secret(value):
+    v = (value or "").strip()
+    return len(v) >= 4 and v.lower() not in sg.DUMMY_VALUES and not v.startswith(("<", "{", "$", ":", "«"))
+
+
+def sql_block_reason(sql):
+    """Why an SQL statement must not be sent through a tool, or None."""
+    if not isinstance(sql, str) or not sql.strip():
+        return None
+    if SQL_SYSTEM_PASSWORD_TABLES_RE.search(sql):
+        return ("this reads role password hashes (pg_authid / pg_shadow / pg_user_mapping) into the chat. "
+                "Use pg_roles to list roles without hashes. " + SQL_HINT)
+    for rx in (SQL_PASSWORD_LITERAL_RE, SQL_CRYPT_LITERAL_RE):
+        for m in rx.finditer(sql):
+            if _sql_literal_is_secret(m.group(1)):
+                return "this SQL contains a literal password. " + SQL_HINT
+    for m in SQL_ASSIGN_LITERAL_RE.finditer(sql):
+        name, literal = m.group(1), m.group(2)
+        if (sg._sensitive_key(name) and len(literal) >= 8 and _sql_literal_is_secret(literal)
+                and (re.search(r"[0-9]", literal) or re.search(r"[^A-Za-z0-9 _.-]", literal))):
+            return f"this SQL assigns a literal secret to `{name}`. " + SQL_HINT
+    return None
+
+
+def _walk_strings(obj, key=""):
+    if isinstance(obj, str):
+        yield key, obj
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk_strings(v, key)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _walk_strings(v, str(k))
+
+
+def _mcp_allowed(tool):
+    path = os.path.join(sg.CONFIG_DIR, "mcp-allow")
+    try:
+        with open(path) as f:
+            patterns = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
+        return False
+    return any(fnmatch.fnmatchcase(tool, p) for p in patterns)
+
+
+def mcp_block_reason(tool, tool_input):
+    """Why a call to an MCP tool must not be sent (a secret in its arguments or in its SQL), or None."""
+    if _mcp_allowed(tool):
+        return None
+    sql_tool = bool(SQL_TOOL_RE.search(tool))
+    for key, value in _walk_strings(tool_input):
+        if key.lower().replace("_", "") in SQL_FIELDS or (sql_tool and key.lower() in ("sql", "statement", "text")):
+            reason = sql_block_reason(value)
+            if reason:
+                return reason
+        k = sg._snake(key)
+        if STRONG_ARG_RE.search(k) and sg._sensitive_key(key) and _literal_secret(value) \
+                and not value.strip().startswith(("<", "{")):
+            return f"`{key}` is a literal secret in the arguments of {tool}. " + MCP_ARG_HINT
+    return None
 
 
 def _split(cmd):

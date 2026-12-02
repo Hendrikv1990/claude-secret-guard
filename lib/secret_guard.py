@@ -49,11 +49,42 @@ PATTERNS = [
     ("AUTH_HEADER", re.compile(r"(?i)(?:authorization|x-api-key|x-webhook-secret|api-key)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?[\"']?(?P<secret>[A-Za-z0-9._~+/=-]{12,})")),
     ("TOKEN", re.compile(r"(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{20,})")),
     ("URL_PASSWORD", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:(?P<secret>[^@\s/]+)@")),
+    # Database: password hashes (pg_authid.rolpassword, users tables), literals in SQL text (slow-query logs,
+    # migrations, EXPLAIN output) and signed URLs (presigned storage links, API keys in query strings).
+    ("PASSWORD_HASH", re.compile(
+        r"SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"
+        r"|\$2[abxy]\$\d{2}\$[./A-Za-z0-9]{53}"
+        r"|\$argon2(?:id|i|d)\$v=\d+\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+"
+        r"|pbkdf2_sha(?:1|256|512)\$\d+\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+")),
+    ("SQL_PASSWORD", re.compile(r"(?i)\bpassword\s+e?'(?P<secret>(?:[^']|'')+)'")),
+    ("SQL_PASSWORD", re.compile(r"(?i)\bcrypt\(\s*'(?P<secret>[^']+)'\s*,\s*gen_salt")),
+    ("URL_SECRET", re.compile(
+        r"(?i)(?<=[?&;])(?:x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|signature|sig|"
+        r"token|access_token|api_key|apikey|secret|password|passwd|pwd|key)=(?P<secret>[^&\s\"'<>#]{8,})")),
 ]
 # Keys a generator made: <lowercase prefix>_<32 random alphanumerics>, e.g. crm_api_<random>. Masked only when the
 # random part really looks random (upper case, lower case and a digit, high entropy), so ids and hashes pass.
 GENERATED_KEY_RE = re.compile(
     r"\b[a-z][a-z0-9]{1,20}(?:_[a-z0-9]{1,20}){0,3}_(?P<rand>[A-Za-z0-9]{32})(?![A-Za-z0-9_])"
+)
+# Any standalone token that looks like a random secret, whatever its shape. Not part of a path, URL, file name,
+# property chain or base64 run, and it must pass _looks_random_token (digit, entropy, not words or a slug).
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_+/.\-«])[A-Za-z0-9][A-Za-z0-9_-]{19,255}(?![A-Za-z0-9_+/\-»]|\.[A-Za-z])")
+HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
+ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+# A token that is the value of an identifier-like key (eventId, project_id, ref, etag, ...) or sits in a
+# class="..." attribute is an id or a style name, not a secret. Masking ids would break follow-up calls.
+ID_CONTEXT_RE = re.compile(
+    r"(?i)(?:\b[a-z0-9_]*(?:id|ids|uuid|guid|ref|etag|cursor|slug|href|src|sha|version|commit|revision|"
+    r"(?:page|sync|continuation|next|resume|delta)_?token)[\"']?\s*(?:=>|[:=])\s*[\"'\[]?"
+    r"|\b(?:class|classname)\s*=\s*[\"'{`][^\"'`]*)$"
+)
+WORD_PART_RE = re.compile(r"^(?:[a-z]{3,}|[A-Z]{3,}|[A-Z][a-z]{2,})$")
+# `my password is X`, `api key: X`, `token=X` in prompts: X is a secret when it has a digit or a symbol.
+CONTEXT_RE = re.compile(
+    r"(?i)(?P<head>\b(?P<key>pass(?:word|wd|phrase)|secret(?:[ _-]?key)?|api[ _-]?(?:key|token)|"
+    r"(?:access|auth|refresh|bearer)[ _-]?token|token|credentials?|private[ _-]?key)s?\b\s*(?:is|are|=|:)\s*[\"'`]?)"
+    r"(?P<secret>[^\s\"'`,;]{8,})"
 )
 BEGIN_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 END_KEY = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -92,9 +123,17 @@ def _label(name):
     return re.sub(r"[^A-Z0-9]+", "_", str(name).upper()).strip("_") or "SECRET"
 
 
+# Opaque values the caller needs back unchanged: pagination cursors, ids, references. Masking them breaks follow-up calls.
+PAGINATION_KEY_RE = re.compile(r"(?:^|_)(?:page|sync|continuation|next|cursor|resume|delta|pagination)_token$")
+ID_KEY_RE = re.compile(
+    r"(?:^|_)(?:id|ids|uuid|guid|ref|etag|cursor|slug|href|src|sha|version|commit|revision)$"
+    r"|(?:page|sync|continuation|next|cursor|resume|delta|pagination)_token$"
+)
+
+
 def _sensitive_key(key):
     k = _snake(key)
-    return bool(STRUCT_KEY_RE.search(k)) and not STRUCT_KEY_SKIP_RE.search(k)
+    return bool(STRUCT_KEY_RE.search(k)) and not STRUCT_KEY_SKIP_RE.search(k) and not PAGINATION_KEY_RE.search(k)
 
 
 def parse_env_file(path):
@@ -175,6 +214,33 @@ def _entropy(s):
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
+def _looks_random_token(tok):
+    """A standalone token that looks like a random secret rather than a hash, id, word or slug."""
+    if UUID_RE.match(tok) or HEX_ONLY_RE.match(tok) or ULID_RE.match(tok) or tok.isdigit():
+        return False  # ids and hashes (git shas, sha256); keys in these shapes need a context word
+    if not (re.search(r"[0-9]", tok) and re.search(r"[A-Za-z]", tok)):
+        return False
+    parts = [p for p in re.split(r"[_-]", tok) if p and not p.isdigit()]
+    if parts and sum(bool(WORD_PART_RE.match(p)) for p in parts) / len(parts) >= 0.5:
+        return False  # snake_case / kebab-case names, branch names, release tags
+    long_enough = len(tok) >= 40
+    if not long_enough and (re.search(r"[a-z]{8,}", tok) or re.search(r"(?:[A-Z][a-z]{2,}){3}", tok)):
+        return False  # long words and CamelCase identifiers
+    return _entropy(tok) >= (4.0 if long_enough else 3.6)
+
+
+def _context_value_is_secret(value):
+    v = value.strip()
+    if len(v) < 8 or v.startswith(("«", "$", "<", "${", "%", "/", "~", "./")) or v.lower() in DUMMY_VALUES \
+            or v.lower() in KV_SKIP_VALUES:
+        return False
+    if "://" in v:
+        return _url_has_password(v)
+    if re.search(r"[\[\](){}<>]", v) and not re.search(r"[0-9]{2,}", v):
+        return False  # code like params[:password]
+    return bool(re.search(r"[0-9]", v) or re.search(r"[^A-Za-z0-9._-]", v))
+
+
 def _looks_generated(rand):
     return (all(re.search(p, rand) for p in (r"[a-z]", r"[A-Z]", r"[0-9]")) and _entropy(rand) >= 3.5)
 
@@ -251,8 +317,9 @@ def fingerprint(value):
 
 
 class Redactor:
-    def __init__(self, known=None, allow=None):
+    def __init__(self, known=None, allow=None, generic=True):
         self.allow = set(allow or ())
+        self.generic = generic  # also mask any standalone token that looks like a random secret
         pairs = {}
         for name, value in (known or {}).items():
             parts = [value] + (value.splitlines() if "\n" in value else [])
@@ -275,7 +342,7 @@ class Redactor:
             def sub(m, label=label):
                 if "secret" in rx.groupindex:
                     s = m.group("secret")
-                    if s in self.allow or s.lower() in DUMMY_VALUES or s.startswith("«"):
+                    if s in self.allow or s.lower() in DUMMY_VALUES or s.startswith(("«", "$", "{", "<")):
                         return m.group(0)
                     start, end = m.span("secret")
                     whole = m.group(0)
@@ -289,7 +356,31 @@ class Redactor:
             if m.group(0) in self.allow or not _looks_generated(m.group("rand")):
                 return m.group(0)
             return "«API_KEY»"
-        return GENERATED_KEY_RE.sub(generated, text)
+        text = GENERATED_KEY_RE.sub(generated, text)
+        if not self.generic:
+            return text
+
+        def token(m):
+            if m.group(0) in self.allow or not _looks_random_token(m.group(0)):
+                return m.group(0)
+            if self._in_path(text, m.start()) or ID_CONTEXT_RE.search(text[max(0, m.start() - 60):m.start()]):
+                return m.group(0)
+            return "«SECRET»"
+        return TOKEN_RE.sub(token, text)
+
+    @staticmethod
+    def _in_path(text, pos):
+        """The token sits in a filesystem path such as /Users/me/x or ~/x/y (a word before it starts with / or ~/)."""
+        word_start = max(text.rfind(" ", 0, pos), text.rfind("\n", 0, pos), text.rfind("\t", 0, pos)) + 1
+        return text[word_start:pos].startswith(("/", "~/", "./", "../"))
+
+    def redact_prompt(self, text):
+        """Like redact, plus `my password is X` / `api key: X` phrases, which only make sense in prose."""
+        def sub(m):
+            if m.group("secret") in self.allow or not _context_value_is_secret(m.group("secret")):
+                return m.group(0)
+            return m.group("head") + f"«{_label(m.group('key'))}»"
+        return CONTEXT_RE.sub(sub, self.redact(text))
 
     def redact_line(self, line):
         if self.values_re:
@@ -362,12 +453,35 @@ class Redactor:
         known values and formats are masked in every string. With kv_text, `password: x` lines in plain
         text are masked too (for config files and free text, not for source code).
         """
+        return self._walk(obj, kv_text, None)
+
+    def _leaf(self, s, kv_text, key):
+        """A string value. Under an id-like or pagination key, random-looking tokens are ids to keep, not secrets."""
+        if key and self.generic and ID_KEY_RE.search(_snake(key)):
+            self.generic = False
+            try:
+                return self._structured_string(s, kv_text)
+            finally:
+                self.generic = True
+        return self._structured_string(s, kv_text)
+
+    def _positional_columns(self, obj):
+        """Row-array results: {"columns": [...] or "fields": [{"name": ...}], "rows": [[...], ...]}."""
+        for ck in ("columns", "fields", "column_names", "headers"):
+            cols = obj.get(ck)
+            if isinstance(cols, list) and cols and all(isinstance(c, (str, dict)) for c in cols):
+                names = [c if isinstance(c, str) else str(c.get("name", "")) for c in cols]
+                return {i: n for i, n in enumerate(names) if n and _sensitive_key(n)}
+        return {}
+
+    def _walk(self, obj, kv_text, key):
         if isinstance(obj, str):
-            return self._structured_string(obj, kv_text)
+            return self._leaf(obj, kv_text, key)
         if isinstance(obj, list):
-            return [self.redact_structured(v, kv_text) for v in obj]
+            return [self._walk(v, kv_text, key) for v in obj]
         if not isinstance(obj, dict):
             return obj
+        positional = self._positional_columns(obj)
         label = None
         name = next((obj[f] for f in NAME_FIELDS if isinstance(obj.get(f), str)), None)
         if name and any(isinstance(obj.get(f), str) for f in VALUE_FIELDS):
@@ -379,6 +493,12 @@ class Redactor:
                     _sensitive_key(k) or (label and k in VALUE_FIELDS and len(v.strip()) >= 4
                                           and not re.fullmatch(r"[0-9.:-]+", v.strip()))):
                 out[k] = f"«{label if (label and k in VALUE_FIELDS and not _sensitive_key(k)) else _label(_snake(k))}»"
+            elif positional and k in ("rows", "data", "values", "records") and isinstance(v, list):
+                out[k] = [
+                    [f"«{_label(_snake(positional[i]))}»" if i in positional and self._maskable(cell)
+                     else self._walk(cell, kv_text, None) for i, cell in enumerate(row)]
+                    if isinstance(row, list) else self._walk(row, kv_text, None)
+                    for row in v]
             else:
-                out[k] = self.redact_structured(v, kv_text)
+                out[k] = self._walk(v, kv_text, k)
         return out

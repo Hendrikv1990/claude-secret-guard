@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code hook entry point.
 
-  guard.py pre     PreToolUse   (Bash, Read, Grep, Edit, Write, NotebookEdit)
+  guard.py pre     PreToolUse   (Bash, Read, Grep, Edit, Write, NotebookEdit, mcp__*)
   guard.py post    PostToolUse  (Bash, Read, mcp__*)
   guard.py prompt  UserPromptSubmit
 """
@@ -52,6 +52,10 @@ def pre(data):
     elif tool in ("Edit", "Write", "NotebookEdit"):
         if guard.is_protected_path(ti.get("file_path") or ti.get("notebook_path")):
             deny("Only the user can change secret-guard's off switch or settings.")
+    elif (tool or "").startswith("mcp__"):
+        reason = guard.mcp_block_reason(tool, ti)
+        if reason:
+            deny(reason)
 
 
 def post_output(new, mcp=False):
@@ -84,6 +88,7 @@ def post(data):
         # MCP: keys named like password/secret/token are masked in JSON results, plus `password: x` lines in text.
         r = sg.Redactor.for_cwd(cwd)
         kv = guard.is_config_file(ti.get("file_path")) if tool == "Read" else True
+        r.generic = kv  # random-looking tokens: in MCP results and config files, not in source code
         new = r.redact_structured(resp, kv_text=kv)
         if new != resp:
             post_output(new, mcp=tool.startswith("mcp__"))
@@ -91,7 +96,7 @@ def post(data):
 
 def prompt(data):
     text = data.get("prompt") or ""
-    redacted = sg.Redactor.for_cwd(data.get("cwd") or os.getcwd()).redact(text)
+    redacted = sg.Redactor.for_cwd(data.get("cwd") or os.getcwd()).redact_prompt(text)
     if redacted != text:
         labels = ", ".join(guard.found_labels(text, redacted)) or "a secret"
         emit({

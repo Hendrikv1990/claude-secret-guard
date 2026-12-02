@@ -86,6 +86,50 @@ class BashRulesTest(unittest.TestCase):
         self.assertNotIn("hunter2pass", reason)
 
 
+class SqlAndMcpRequestRulesTest(unittest.TestCase):
+    """Requests Claude sends to database MCP tools: a secret in the SQL or in an argument would sit in the chat."""
+
+    def test_sql_with_secret_literals_is_blocked(self):
+        for sql in ["ALTER ROLE app WITH PASSWORD 'hunter2pass'", "CREATE USER bob PASSWORD 'hunter2pass'",
+                    "CREATE ROLE x LOGIN ENCRYPTED PASSWORD 'hunter2pass'",
+                    "UPDATE users SET password = crypt('hunter2pass', gen_salt('bf')) WHERE id = 1",
+                    "SELECT rolname, rolpassword FROM pg_authid", "select * from pg_shadow",
+                    "UPDATE integrations SET api_key = 'sk-abc12345xyz' WHERE id = 1"]:
+            self.assertIsNotNone(guard.sql_block_reason(sql), sql)
+
+    def test_ordinary_sql_passes(self):
+        for sql in ["ALTER ROLE app PASSWORD NULL", "SELECT count(*) FROM users WHERE password IS NULL",
+                    "ALTER TABLE users ADD COLUMN password_digest text", "SELECT id, email FROM users LIMIT 5",
+                    "UPDATE users SET password_reset_token = NULL", "SELECT * FROM orders WHERE status = 'pending'",
+                    "ALTER ROLE app PASSWORD 'changeme'", "UPDATE settings SET token = 'x'",
+                    "CREATE INDEX idx_pw ON users (password_digest)", "SELECT 1"]:
+            self.assertIsNone(guard.sql_block_reason(sql), sql)
+
+    def test_reason_does_not_echo_the_secret(self):
+        reason = guard.sql_block_reason("ALTER ROLE app WITH PASSWORD 'hunter2pass'")
+        self.assertNotIn("hunter2pass", reason)
+        self.assertIn("psql", reason)
+
+    def test_mcp_arguments_with_literal_secrets_are_blocked(self):
+        for args in [{"password": "hunter2pass"}, {"user": {"client_secret": "Zq81xPv02LmNa7Rt5Ywq"}},
+                     {"smtp": [{"api_key": "sk-test-abcdef1234"}]}, {"privateKey": "abcd1234efgh"}]:
+            self.assertIsNotNone(guard.mcp_block_reason("mcp__Neon__create_auth_user", args), args)
+
+    def test_ordinary_mcp_arguments_pass(self):
+        for args in [{"projectId": "cool-123", "email": "a@b.co"}, {"password": ""}, {"password": "<password>"},
+                     {"secret_name": "my-secret"}, {"page_token": "abcdefgh12345"}, {"client_secret": "changeme"},
+                     {"api_key_id": "abcdefgh12345"}, {"limit": 10, "token_count": 5}]:
+            self.assertIsNone(guard.mcp_block_reason("mcp__Neon__list_projects", args), args)
+
+    def test_sql_is_checked_in_sql_fields_and_sql_tools(self):
+        bad = "ALTER ROLE app PASSWORD 'hunter2pass'"
+        self.assertIsNotNone(guard.mcp_block_reason("mcp__Neon__run_sql", {"sql": bad, "projectId": "p"}))
+        self.assertIsNotNone(guard.mcp_block_reason("mcp__Neon__run_sql_transaction", {"sqlStatements": ["select 1", bad]}))
+        self.assertIsNotNone(guard.mcp_block_reason("mcp__x__anything", {"query": bad}))
+        self.assertIsNone(guard.mcp_block_reason("mcp__x__anything", {"title": bad}))
+        self.assertIsNone(guard.mcp_block_reason("mcp__Neon__run_sql", {"sql": "select 1"}))
+
+
 class FileRulesTest(unittest.TestCase):
     def test_secret_files(self):
         for p in ["/a/.env", "/a/.env.local", "/a/config/master.key", "/a/key.pem",
@@ -212,6 +256,34 @@ class HookProcessTest(unittest.TestCase):
         hso = out["hookSpecificOutput"]
         self.assertEqual(hso.get("updatedToolOutput") or hso.get("updatedMCPToolOutput"), "config says «SERVICE_API_TOKEN»")
 
+    def test_pre_mcp_denies_secret_in_sql_and_arguments(self):
+        for tool, ti in [("mcp__Neon__run_sql", {"sql": "ALTER ROLE app PASSWORD 'hunter2pass'"}),
+                         ("mcp__Neon__create_auth_user", {"email": "a@b.co", "password": "hunter2pass"})]:
+            _, out, _ = run_hook("pre", {"tool_name": tool, "cwd": self.dir, "tool_input": ti}, self.env)
+            hso = out["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "deny", tool)
+            self.assertNotIn("hunter2pass", hso["permissionDecisionReason"])
+
+    def test_pre_mcp_allows_normal_calls_and_allowlisted_tools(self):
+        ok = {"tool_name": "mcp__Neon__run_sql", "cwd": self.dir, "tool_input": {"sql": "select 1"}}
+        self.assertEqual(run_hook("pre", ok, self.env)[:2], (0, None))
+        os.makedirs(os.path.join(self.dir, "cfg"))
+        with open(os.path.join(self.dir, "cfg", "mcp-allow"), "w") as f:
+            f.write("# tools allowed to take secrets as arguments\nmcp__Neon__create_auth_*\n")
+        p = {"tool_name": "mcp__Neon__create_auth_user", "cwd": self.dir,
+             "tool_input": {"email": "a@b.co", "password": "hunter2pass"}}
+        self.assertEqual(run_hook("pre", p, self.env)[:2], (0, None))
+
+    def test_post_neon_style_results_through_the_hook(self):
+        uri = "postgresql://app:Zq81xPv02LmNa7Rt5Ywq@ep-x.neon.tech/neondb"
+        payload = {"tool_name": "mcp__Neon__get_connection_string", "cwd": self.dir, "tool_input": {},
+                   "tool_response": [{"type": "text", "text": json.dumps({"uri": uri})}]}
+        _, out, _ = run_hook("post", payload, self.env)
+        hso = out["hookSpecificOutput"]
+        new = hso.get("updatedToolOutput") or hso.get("updatedMCPToolOutput")
+        self.assertNotIn("Zq81xPv02LmNa7Rt5Ywq", new[0]["text"])
+        self.assertIn("ep-x.neon.tech", new[0]["text"])
+
     def test_post_mcp_silent_when_clean(self):
         payload = {"tool_name": "mcp__x__y", "cwd": self.dir, "tool_input": {},
                    "tool_response": [{"type": "text", "text": json.dumps({"id": 1, "name": "x"})}]}
@@ -249,6 +321,31 @@ class HookProcessTest(unittest.TestCase):
         self.assertEqual(out["decision"], "block")
         self.assertNotIn(key, out["reason"])
         self.assertIn("API_KEY", out["reason"])
+
+    def test_prompt_with_any_random_looking_key_is_blocked(self):
+        for text in ["here: k3J9xQ2mP7vL5nR8tY1wZ4bC6dF0gH2jK9sA3eU7", "my password is hunter2pass please"]:
+            _, out, _ = run_hook("prompt", {"cwd": self.dir, "prompt": text}, self.env)
+            self.assertEqual(out["decision"], "block", text)
+            self.assertNotIn("k3J9xQ2mP7vL5nR8tY1wZ4bC6dF0gH2jK9sA3eU7", out["reason"])
+            self.assertNotIn("hunter2pass", out["reason"])
+
+    def test_prompt_with_git_sha_and_words_passes(self):
+        text = "why did 9fceb02d0ae598e95dc970b74767f19372d61af8 change the password reset flow on fix-secret-guard-prompt-hook-1?"
+        self.assertEqual(run_hook("prompt", {"cwd": self.dir, "prompt": text}, self.env)[:2], (0, None))
+
+    def test_post_bash_masks_random_looking_tokens(self):
+        payload = {"tool_name": "Bash", "cwd": self.dir, "tool_input": {"command": "x"},
+                   "tool_response": {"stdout": "k=k3J9xQ2mP7vL5nR8tY1wZ4bC6dF0gH2jK9sA3eU7\n", "stderr": "",
+                                     "interrupted": False, "isImage": False}}
+        _, out, _ = run_hook("post", payload, self.env)
+        self.assertEqual(out["hookSpecificOutput"]["updatedToolOutput"]["stdout"], "k=«SECRET»\n")
+
+    def test_post_read_of_source_files_is_not_touched_by_the_generic_rule(self):
+        f = os.path.join(self.dir, "lib.js")
+        payload = {"tool_name": "Read", "cwd": self.dir, "tool_input": {"file_path": f},
+                   "tool_response": {"type": "text", "file": {"filePath": f,
+                                     "content": "const id = 'k3J9xQ2mP7vL5nR8tY1wZ4bC6dF0gH2jK9sA3eU7'\n"}}}
+        self.assertEqual(run_hook("post", payload, self.env)[:2], (0, None))
 
     def test_clean_prompt_passes(self):
         payload = {"cwd": self.dir, "prompt": "use $SERVICE_API_TOKEN from .env"}

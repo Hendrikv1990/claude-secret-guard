@@ -41,7 +41,7 @@ if mode != "--uninstall":
     def hook(arg, **extra):
         return dict({"type": "command", "command": f'"{py}" "{guard}" {arg}', "timeout": 15}, **extra)
     hooks.setdefault("PreToolUse", []).append(
-        {"matcher": "Bash|Read|Grep|Edit|Write|NotebookEdit", "hooks": [hook("pre", onFailure="block")]})
+        {"matcher": "Bash|Read|Grep|Edit|Write|NotebookEdit|mcp__.*", "hooks": [hook("pre", onFailure="block")]})
     hooks.setdefault("PostToolUse", []).append({"matcher": "^(Bash|Read|mcp__.*)$", "hooks": [hook("post")]})
     hooks.setdefault("UserPromptSubmit", []).append({"hooks": [hook("prompt", onFailure="block")]})
 if not hooks:
