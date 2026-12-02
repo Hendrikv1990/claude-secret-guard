@@ -100,5 +100,44 @@ class KeyNameMaskingTest(unittest.TestCase):
         self.assertEqual(r.redact_structured({"password": "keepme123"}), {"password": "keepme123"})
 
 
+RAND32 = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4Z"  # 32 mixed-case alphanumerics, all distinct
+
+
+class GeneratedKeyTest(unittest.TestCase):
+    """Keys shaped like the api-key skill makes them: <prefix>_<32 random alphanumerics>."""
+
+    def test_masks_prefixed_random_keys(self):
+        for key in [f"crm_api_{RAND32}", f"glcrm_make_{RAND32}", f"nhcapi_powerbi_live_{RAND32}", f"acme_{RAND32}"]:
+            out = redactor().redact(f"use {key} here")
+            self.assertEqual(out, "use «API_KEY» here", key)
+
+    def test_masks_inside_json_and_urls(self):
+        out = redactor().redact(f'{{"k": "crm_api_{RAND32}"}} and ?key=crm_api_{RAND32}&x=1')
+        self.assertNotIn(RAND32, out)
+
+    def test_leaves_lookalikes_alone(self):
+        for text in [
+            "user_session_" + "0123456789abcdef" * 2,        # hex, no upper case: a hash or id
+            "cache_" + "abcdefghijklmnopqrstuvwxyz012345",     # no upper case
+            "cache_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",     # no lower case
+            "cache_" + "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEf",     # no digit
+            "my_function_name_here",
+            "build_" + RAND32 + "X",                           # 33 chars: not this shape
+            "build_" + RAND32[:31],                            # 31 chars
+            "sha256_" + "a" * 32,
+            "Crm_api_" + RAND32,                               # prefix must be lowercase
+        ]:
+            self.assertEqual(redactor().redact(text), text, text)
+
+    def test_allowlist_wins(self):
+        key = f"crm_api_{RAND32}"
+        r = sg.Redactor({}, {key})
+        self.assertEqual(r.redact(key), key)
+
+    def test_mcp_and_structured_output_masks_it_too(self):
+        out = redactor().redact_structured({"note": f"token crm_api_{RAND32}"})
+        self.assertEqual(out["note"], "token «API_KEY»")
+
+
 if __name__ == "__main__":
     unittest.main()

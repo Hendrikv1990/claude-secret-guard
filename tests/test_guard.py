@@ -243,6 +243,13 @@ class HookProcessTest(unittest.TestCase):
         _, out, _ = run_hook("pre", payload, self.env)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_prompt_with_generated_style_key_is_blocked(self):
+        key = "crm_api_" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4Z"
+        _, out, _ = run_hook("prompt", {"cwd": self.dir, "prompt": f"{key} this one"}, self.env)
+        self.assertEqual(out["decision"], "block")
+        self.assertNotIn(key, out["reason"])
+        self.assertIn("API_KEY", out["reason"])
+
     def test_clean_prompt_passes(self):
         payload = {"cwd": self.dir, "prompt": "use $SERVICE_API_TOKEN from .env"}
         self.assertEqual(run_hook("prompt", payload, self.env)[:2], (0, None))

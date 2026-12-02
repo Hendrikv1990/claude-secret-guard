@@ -50,6 +50,11 @@ PATTERNS = [
     ("TOKEN", re.compile(r"(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/=-]{20,})")),
     ("URL_PASSWORD", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:(?P<secret>[^@\s/]+)@")),
 ]
+# Keys a generator made: <lowercase prefix>_<32 random alphanumerics>, e.g. crm_api_<random>. Masked only when the
+# random part really looks random (upper case, lower case and a digit, high entropy), so ids and hashes pass.
+GENERATED_KEY_RE = re.compile(
+    r"\b[a-z][a-z0-9]{1,20}(?:_[a-z0-9]{1,20}){0,3}_(?P<rand>[A-Za-z0-9]{32})(?![A-Za-z0-9_])"
+)
 BEGIN_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 END_KEY = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
@@ -170,6 +175,10 @@ def _entropy(s):
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
+def _looks_generated(rand):
+    return (all(re.search(p, rand) for p in (r"[a-z]", r"[A-Z]", r"[0-9]")) and _entropy(rand) >= 3.5)
+
+
 def _looks_random(value):
     """High-entropy token under a neutral name. UUIDs are IDs unless their name says otherwise."""
     if UUID_RE.match(value):
@@ -275,7 +284,12 @@ class Redactor:
                     return m.group(0)
                 return f"«{label}»"
             text = rx.sub(sub, text)
-        return text
+
+        def generated(m):
+            if m.group(0) in self.allow or not _looks_generated(m.group("rand")):
+                return m.group(0)
+            return "«API_KEY»"
+        return GENERATED_KEY_RE.sub(generated, text)
 
     def redact_line(self, line):
         if self.values_re:
